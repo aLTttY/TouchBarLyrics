@@ -1,376 +1,342 @@
 #import "TBLyrics.h"
+#import "TBTrackMatcher.h"
+#import "TBDiagnostics.h"
 #import <sqlite3.h>
+#import <float.h>
+#import <math.h>
+#import <limits.h>
 
-NS_ASSUME_NONNULL_BEGIN
-
-static NSString *TBLowerNoSpace(NSString *s) {
-    return [[s stringByReplacingOccurrencesOfString:@" " withString:@""]
-        lowercaseString];
+static NSDictionary *TBDictionary(id value) {
+    return [value isKindOfClass:NSDictionary.class] ? value : @{};
 }
-
-static NSString *TBNorm(NSString *s) {
-    return TBLowerNoSpace(s ?: @"");
+static NSArray *TBArray(id value) {
+    return [value isKindOfClass:NSArray.class] ? value : @[];
 }
-
-/// 版本后缀降权:伴奏/和声/DJ/加速/翻唱等常无词或词不同
-static BOOL TBVersionSuffix(NSString *name) {
-    static NSRegularExpression *re = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        re = [NSRegularExpression regularExpressionWithPattern:
-            @"伴奏|和声|DJ|Remix|remix|加速|降速|0\\.9x|1\\.2x|[Ll]ive|现场|[Cc]over|翻唱|纯音乐|Instrumental"
-            options:0 error:NULL];
-    });
-    return [re numberOfMatchesInString:name ?: @""
-                               options:0 range:NSMakeRange(0, (name ?: @"").length)] > 0;
+static NSString *TBString(id value) {
+    return [value isKindOfClass:NSString.class] ? value : @"";
 }
-
-@implementation TBLyricLine
-- (instancetype)initWithTime:(double)t text:(NSString *)s {
-    self = [super init];
-    if (self) { _time = t; _text = s; }
-    return self;
+static double TBDouble(id value) {
+    return [value isKindOfClass:NSNumber.class] && isfinite([value doubleValue]) ? [value doubleValue] : 0;
 }
-@end
+static NSNumber *TBNetEaseID(id value) {
+    // The desktop history database stores IDs as strings; HTTP search usually uses numbers.
+    NSString *text = [value isKindOfClass:NSNumber.class] ? [value stringValue] : TBString(value);
+    if (!text.length || text.length > 19 || [text rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet].location != NSNotFound) return nil;
+    unsigned long long identifier = 0;
+    NSScanner *scanner = [NSScanner scannerWithString:text];
+    if (![scanner scanUnsignedLongLong:&identifier] || !scanner.isAtEnd || identifier == 0 || identifier > LLONG_MAX) return nil;
+    return @(identifier);
+}
+static NSArray<NSString *> *TBArtistList(id value) {
+    NSMutableArray *names = [NSMutableArray array];
+    for (id item in TBArray(value)) {
+        NSString *name = TBString(TBDictionary(item)[@"name"]);
+        if (name.length) [names addObject:name];
+    }
+    return names;
+}
 
 @interface TBLyrics ()
 @property (nonatomic, strong) NSCache<NSString *, NSArray<TBLyricLine *> *> *cache;
+@property (nonatomic, strong) NSURLSession *session;
+@property (nonatomic, copy) NSString *historyPath;
+@property (nonatomic, strong) dispatch_queue_t historyQueue;
+@end
+
+@interface TBLyricsRequest ()
+@property (nonatomic, strong) TBLyrics *service;
+@property (nonatomic, copy) NSString *title, *artist, *key;
+@property (nonatomic) double duration;
+@property (nonatomic, copy) TBLyricsCallback completion;
+@property (nonatomic, strong) NSMutableSet<NSURLSessionDataTask *> *tasks;
+@property (nonatomic, strong) NSMutableSet<NSString *> *triedIDs;
+@property (nonatomic, strong) dispatch_source_t deadline;
+@property (nonatomic) BOOL finished, retriedHistory;
+@property (nonatomic, copy) NSString *requestID, *outcome;
+@property (nonatomic) double startedAt;
+- (void)start;
 @end
 
 @implementation TBLyrics
-
 + (instancetype)shared {
-    static TBLyrics *s = nil;
+    static TBLyrics *instance;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = [[self alloc] init]; });
-    return s;
+    dispatch_once(&once, ^{ instance = [[self alloc] init]; });
+    return instance;
 }
-
-/// 从网易云客户端本地数据库读当前歌曲的精确 song id。行写入有延迟
-/// (开播后约 30~90s 才入库),故需要轮询重试。
-+ (nullable NSNumber *)historySongIdForTitle:(NSString *)title {
-    NSString *dbPath = [@"/Users/lumingyuan/Library/Application Support/com.netease.163music/Documents/storage/sqlite_storage.sqlite3"
-        stringByExpandingTildeInPath];
-    NSString *copyPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"tbl_nm_history.sqlite3"];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm removeItemAtPath:copyPath error:NULL];
-    if (![fm copyItemAtPath:dbPath toPath:copyPath error:NULL]) return nil;
-
-    NSNumber *result = nil;
-    sqlite3 *db = NULL;
-    if (sqlite3_open_v2(copyPath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(db, "SELECT jsonStr FROM historyTracks ORDER BY playtime DESC LIMIT 30",
-                               -1, &stmt, NULL) == SQLITE_OK) {
-            NSString *want = TBLowerNoSpace(title);
-            while (sqlite3_step(stmt) == SQLITE_ROW) {
-                const unsigned char *js = sqlite3_column_text(stmt, 0);
-                if (!js) continue;
-                id json = [NSJSONSerialization JSONObjectWithData:
-                    [NSData dataWithBytes:js length:strlen((const char *)js)] options:0 error:NULL];
-                NSString *name = [json isKindOfClass:[NSDictionary class]] ? json[@"name"] : nil;
-                if (![name isKindOfClass:[NSString class]]) continue;
-                if ([TBLowerNoSpace(name) isEqualToString:want]) {
-                    id sid = json[@"id"];
-                    if ([sid isKindOfClass:[NSNumber class]]) result = sid;
-                    break;
-                }
-            }
-            sqlite3_finalize(stmt);
-        }
-        sqlite3_close(db);
+- (instancetype)init {
+    NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    configuration.timeoutIntervalForRequest = 6;
+    configuration.timeoutIntervalForResource = 8;
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+                     @"Library/Application Support/com.netease.163music/Documents/storage/sqlite_storage.sqlite3"];
+    return [self initWithSession:[NSURLSession sessionWithConfiguration:configuration] historyPath:path];
+}
+- (instancetype)initWithSession:(NSURLSession *)session historyPath:(NSString *)historyPath {
+    if ((self = [super init])) {
+        _session = session;
+        _historyPath = [historyPath copy];
+        _historyQueue = dispatch_queue_create("com.tbl.history", DISPATCH_QUEUE_SERIAL);
+        _cache = [[NSCache alloc] init];
+        _cache.countLimit = 128;
     }
-    [fm removeItemAtPath:copyPath error:NULL];
-    return result;
+    return self;
+}
+- (TBLyricsRequest *)lyricsForTitle:(NSString *)title artist:(NSString *)artist
+                          duration:(double)duration completion:(TBLyricsCallback)completion {
+    NSAssert(NSThread.isMainThread, @"Lyrics requests must start on the main thread");
+    TBLyricsRequest *request = [[TBLyricsRequest alloc] init];
+    request.service = self;
+    request.requestID = [NSUUID.UUID.UUIDString substringToIndex:8];
+    request.title = [title copy];
+    request.artist = artist ?: @"";
+    request.duration = isfinite(duration) ? MAX(0, duration) : 0;
+    // Structured keys avoid delimiter collisions and distinguish recordings by duration.
+    NSData *key = [NSJSONSerialization dataWithJSONObject:
+                   @[TBNormalizeTrackText(title), request.artist.lowercaseString, @(round(request.duration))]
+                                                   options:0 error:NULL];
+    request.key = [[NSString alloc] initWithData:key encoding:NSUTF8StringEncoding];
+    request.completion = completion;
+    request.tasks = [NSMutableSet set];
+    request.triedIDs = [NSMutableSet set];
+    dispatch_async(dispatch_get_main_queue(), ^{ [request start]; });
+    return request;
+}
+@end
+
+@implementation TBLyricsRequest
+- (void)start {
+    if (self.finished) return;
+    self.startedAt = NSProcessInfo.processInfo.systemUptime;
+    TBLog(@"[%@] lookup %@ — %@ duration=%.3f", self.requestID, self.title, self.artist, self.duration);
+    NSArray *cached = [self.service.cache objectForKey:self.key];
+    if (cached) { self.outcome = @"cache"; [self finish:cached]; return; }
+    if (!self.title.length) { [self finish:nil]; return; }
+    self.deadline = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(self.deadline, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC),
+                              DISPATCH_TIME_FOREVER, 100 * NSEC_PER_MSEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(self.deadline, ^{
+        typeof(self) request = weakSelf;
+        request.outcome = @"timeout";
+        [request finish:nil];
+    });
+    dispatch_resume(self.deadline);
+    [self readHistory:^(NSNumber *songID) {
+        if (songID) {
+            [self fetchLyric:songID provider:0 completion:^(NSArray *lines) {
+                if (lines.count) [self finish:lines]; else [self searchAttempt:0];
+            }];
+        } else [self searchAttempt:0];
+    }];
+}
+- (void)cancel {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self cancel]; });
+        return;
+    }
+    if (self.finished) return;
+    self.completion = nil;
+    self.outcome = @"cancelled";
+    [self finish:nil];
+}
+- (void)finish:(NSArray<TBLyricLine *> *)lines {
+    if (self.finished) return;
+    self.finished = YES;
+    TBLog(@"[%@] finish outcome=%@ lines=%lu after=%.2fs", self.requestID,
+          self.outcome ?: (lines.count ? @"success" : @"no-reliable-lyrics"), (unsigned long)lines.count,
+          self.startedAt ? NSProcessInfo.processInfo.systemUptime - self.startedAt : 0);
+    if (self.deadline) { dispatch_source_cancel(self.deadline); self.deadline = nil; }
+    for (NSURLSessionDataTask *task in self.tasks) [task cancel];
+    [self.tasks removeAllObjects];
+    if (lines.count) [self.service.cache setObject:lines forKey:self.key];
+    TBLyricsCallback completion = self.completion;
+    self.completion = nil;
+    if (completion) completion(lines.count ? lines : nil);
 }
 
-- (void)lyricsForTitle:(NSString *)title artist:(nullable NSString *)artist
-              duration:(double)targetSec
-            completion:(TBLyricsCallback)completion {
-    NSString *key = [NSString stringWithFormat:@"%@|%@", title, artist ?: @""];
-    NSArray<TBLyricLine *> *hit = [self.cache objectForKey:key];
-    if (hit) { dispatch_async(dispatch_get_main_queue(), ^{ completion(hit); }); return; }
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        __weak typeof(self) wself = self;
-        __block BOOL done = NO;
-        // 准确优先:只在拿到"与播放内容一致"的歌词时才显示。
-        // 历史库行延迟 30~90s 入库,每 8s 轮询一次,约 3.5 分钟拿不到
-        // (比如没在网易云听)才退回搜索链。
-        __block NSInteger attempt = 0;
-        __block void (^pollHistory)(void);
-        void (^qqFallback)(NSString *query) = ^(NSString *query) {
-            [wself searchQQ:query target:targetSec artist:artist
-                completion:^(NSString *_Nullable mid) {
-                if (!mid) return;
-                [wself fetchQQLyric:mid completion:^(NSArray<TBLyricLine *> *_Nullable lines) {
-                    if (!lines || done) return;
-                    done = YES;
-                    [wself.cache setObject:lines forKey:key];
-                    dispatch_async(dispatch_get_main_queue(), ^{ completion(lines); });
-                }];
-            }];
-        };
-        pollHistory = ^{
-            if (done || attempt >= 26) {
-                // 超时(~3.5 分钟):历史库始终没有本行 → 搜索链兜底
-                if (!done) {
-                    done = YES;
-                    NSString *q = artist.length
-                        ? [NSString stringWithFormat:@"%@ %@", title, artist] : title;
-                    [wself runAttempt:0 queries:@[q, title, q, title]
-                        target:targetSec artist:artist key:key
-                        completion:^(NSArray<TBLyricLine *> *_Nullable lines) {
-                        dispatch_async(dispatch_get_main_queue(), ^{ completion(lines); });
-                    }];
-                }
-                return;
-            }
-            attempt++;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
-                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                NSNumber *hid = [TBLyrics historySongIdForTitle:title];
-                if (!hid) { pollHistory(); return; }
-                // 行已入库:精确 id 取词;网易云没词则 QQ 同名兜底
-                [wself fetchNetEaseLyric:hid completion:^(NSArray<TBLyricLine *> *_Nullable lines) {
-                    if (done) return;
-                    if (lines) {
-                        done = YES;
-                        [wself.cache setObject:lines forKey:key];
-                        dispatch_async(dispatch_get_main_queue(), ^{ completion(lines); });
-                        return;
+/// Read the live database read-only, including its WAL. Never copy to a shared temporary filename.
+- (void)readHistory:(void (^)(NSNumber *songID))completion {
+    NSString *path = self.service.historyPath;
+    if (!path.length) { completion(nil); return; }
+    dispatch_async(self.service.historyQueue, ^{
+        NSNumber *bestID = nil;
+        double bestScore = DBL_MAX;
+        double secondScore = DBL_MAX;
+        NSMutableDictionary *rejections = [NSMutableDictionary dictionary];
+        int databaseStatus = SQLITE_OK;
+        sqlite3 *db = NULL;
+        databaseStatus = sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL);
+        if (databaseStatus == SQLITE_OK) {
+            sqlite3_busy_timeout(db, 100);
+            sqlite3_stmt *statement = NULL;
+            databaseStatus = sqlite3_prepare_v2(db, "SELECT jsonStr FROM historyTracks ORDER BY playtime DESC LIMIT 100", -1,
+                                               &statement, NULL);
+            if (databaseStatus == SQLITE_OK) {
+                while (sqlite3_step(statement) == SQLITE_ROW) {
+                    const void *bytes = sqlite3_column_blob(statement, 0);
+                    int length = sqlite3_column_bytes(statement, 0);
+                    if (!bytes || length <= 0 || length > 1024 * 1024) continue;
+                    NSDictionary *song = TBDictionary([NSJSONSerialization JSONObjectWithData:
+                                          [NSData dataWithBytes:bytes length:(NSUInteger)length] options:0 error:NULL]);
+                    NSArray *artists = TBArtistList(song[@"ar"] ?: song[@"artists"]);
+                    double duration = TBDouble(song[@"dt"] ?: song[@"duration"]) / 1000;
+                    NSString *reason = nil;
+                    double score = TBTrackMatchScoreWithReason(self.title, self.artist, self.duration,
+                                                               TBString(song[@"name"]), artists, duration, &reason);
+                    if (reason) rejections[reason] = @([rejections[reason] unsignedIntegerValue] + 1);
+                    NSNumber *songID = TBNetEaseID(song[@"id"]);
+                    if (songID && score < DBL_MAX) {
+                        if (score < bestScore) {
+                            secondScore = bestScore;
+                            bestID = songID;
+                            bestScore = score;
+                        } else if (![songID isEqual:bestID]) secondScore = MIN(secondScore, score);
                     }
-                    qqFallback(artist.length
-                        ? [NSString stringWithFormat:@"%@ %@", title, artist] : title);
-                }];
-            });
-        };
-        // 开播瞬间先查一次(重放的歌历史库已有,秒出)
-        NSNumber *hid0 = [TBLyrics historySongIdForTitle:title];
-        if (hid0) {
-            [wself fetchNetEaseLyric:hid0 completion:^(NSArray<TBLyricLine *> *_Nullable lines) {
-                if (lines) {
-                    done = YES;
-                    [wself.cache setObject:lines forKey:key];
-                    dispatch_async(dispatch_get_main_queue(), ^{ completion(lines); });
-                    return;
                 }
-                // 精确 id 也没词:QQ 同名,随后仍轮询(防御)
-                qqFallback(title);
-            }];
+            }
+            if (statement) sqlite3_finalize(statement);
         }
-        pollHistory();
+        if (db) sqlite3_close(db);
+        if (!self.artist.length && secondScore - bestScore < 1) bestID = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.finished) return;
+            TBLog(@"[%@] history id=%@ sqlite=%d rejected=%@", self.requestID, bestID ?: @"none", databaseStatus, rejections);
+            completion(bestID);
+        });
     });
 }
 
-- (void)runAttempt:(NSInteger)i queries:(NSArray<NSString *> *)queries
-            target:(double)target artist:(nullable NSString *)artist key:(NSString *)key
-        completion:(void (^)(NSArray<TBLyricLine *> *_Nullable lines))completion {
-    if (i >= queries.count) {
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+- (void)searchAttempt:(NSUInteger)attempt {
+    if (self.finished) return;
+    NSUInteger queryCount = self.artist.length ? 2 : 1;
+    if (attempt >= queryCount * 2) {
+        // The client can publish history after metadata. One bounded retry, without delaying all searches.
+        if (self.retriedHistory || !self.service.historyPath.length) { [self finish:nil]; return; }
+        self.retriedHistory = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (self.finished) return;
+            [self readHistory:^(NSNumber *songID) {
+                if (!songID) { [self finish:nil]; return; }
+                [self fetchLyric:songID provider:0 completion:^(NSArray *lines) { [self finish:lines]; }];
+            }];
+        });
         return;
     }
-    BOOL isQQ = (i >= 2);
-    NSString *query = queries[i];
-    __weak typeof(self) wself = self;
-    void (^fail)(void) = ^{
-        [wself runAttempt:i + 1 queries:queries target:target artist:artist key:key completion:completion];
-    };
-    void (^succeed)(NSArray<TBLyricLine *> *) = ^(NSArray<TBLyricLine *> *lines) {
-        [wself.cache setObject:lines forKey:key];
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(lines); });
-    };
-
-    if (!isQQ) {
-        [self searchNetEase:query target:target artist:artist
-            completion:^(NSNumber *_Nullable songId) {
-            if (!songId) return fail();
-            [wself fetchNetEaseLyric:songId completion:^(NSArray<TBLyricLine *> *_Nullable lines) {
-                if (!lines) return fail();
-                succeed(lines);
-            }];
+    NSUInteger provider = attempt / queryCount;
+    NSString *query = (attempt % queryCount == 0 && self.artist.length)
+        ? [NSString stringWithFormat:@"%@ %@", self.title, self.artist] : self.title;
+    NSString *url = provider == 0 ? @"https://music.163.com/api/search/get/web"
+                                  : @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp";
+    NSDictionary *parameters = provider == 0 ? @{@"s": query, @"type": @1, @"limit": @20}
+                                              : @{@"w": query, @"format": @"json", @"p": @1, @"n": @20};
+    [self getJSON:url parameters:parameters provider:provider completion:^(NSDictionary *json) {
+        id payload = provider == 0 ? TBDictionary(json[@"result"])[@"songs"]
+                                   : TBDictionary(TBDictionary(json[@"data"])[@"song"])[@"list"];
+        NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+        NSMutableDictionary *rejections = [NSMutableDictionary dictionary];
+        for (id item in TBArray(payload)) {
+            NSDictionary *song = TBDictionary(item);
+            NSString *name = TBString(song[provider == 0 ? @"name" : @"songname"]);
+            NSArray *artists = TBArtistList(song[provider == 0 ? @"artists" : @"singer"]);
+            double duration = TBDouble(song[provider == 0 ? @"duration" : @"interval"]) / (provider == 0 ? 1000 : 1);
+            NSString *reason = nil;
+            double score = TBTrackMatchScoreWithReason(self.title, self.artist, self.duration, name, artists, duration, &reason);
+            if (reason) rejections[reason] = @([rejections[reason] unsignedIntegerValue] + 1);
+            id identifier = provider == 0 ? TBNetEaseID(song[@"id"]) : song[@"songmid"];
+            BOOL validID = provider == 0 ? identifier != nil : TBString(identifier).length > 0;
+            if (validID && score < DBL_MAX) [candidates addObject:@{@"id": identifier, @"score": @(score)}];
+        }
+        [candidates sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"score"] compare:b[@"score"]];
         }];
-    } else {
-        [self searchQQ:query target:target artist:artist completion:^(NSString *_Nullable mid) {
-            if (!mid) return fail();
-            [wself fetchQQLyric:mid completion:^(NSArray<TBLyricLine *> *_Nullable lines) {
-                if (!lines) return fail();
-                succeed(lines);
-            }];
+        // Without artist metadata, equally plausible recordings must not be guessed.
+        if (!self.artist.length && candidates.count > 1
+            && fabs([candidates[0][@"score"] doubleValue] - [candidates[1][@"score"] doubleValue]) < 1) {
+            [candidates removeAllObjects];
+        }
+        TBLog(@"[%@] search %@ attempt=%lu returned=%lu accepted=%lu rejected=%@", self.requestID,
+              provider == 0 ? @"NetEase" : @"QQ", (unsigned long)attempt,
+              (unsigned long)TBArray(payload).count, (unsigned long)candidates.count, rejections);
+        [self tryCandidates:candidates index:0 provider:provider completion:^(NSArray *lines) {
+            if (lines.count) [self finish:lines]; else [self searchAttempt:attempt + 1];
         }];
-    }
+    }];
 }
-
-#pragma mark - 候选评分(歌手匹配优先,版本后缀降权,时长就近)
-
-/// 候选综合分:越小越好 = 时长差 + 歌手不匹配罚 20 + 版本后缀罚 15
-+ (double)scoreCandidateName:(NSString *)name
-                candidateArt:(NSString *)candidateArtists
-                       query:(NSString *)query
-               playingArtist:(NSString *)playingArtist
-                   targetSec:(double)targetSec
-                candidateSec:(double)candSec {
-    double diff = (targetSec > 1 && candSec > 1) ? fabs(candSec - targetSec) : 15;
-    double score = diff;
-    NSString *pa = TBNorm(playingArtist);
-    NSString *ca = TBNorm(candidateArtists);
-    if (pa.length >= 2 && ca.length >= 2 && [ca containsString:pa]) score += 0;
-    else score += 20;
-    if (TBVersionSuffix(name)) score += 15;
-    (void)query;
-    return score;
+- (void)tryCandidates:(NSArray<NSDictionary *> *)candidates index:(NSUInteger)index provider:(NSUInteger)provider
+            completion:(TBLyricsCallback)completion {
+    if (self.finished) return;
+    if (index >= MIN(candidates.count, (NSUInteger)3)) { completion(nil); return; }
+    [self fetchLyric:candidates[index][@"id"] provider:provider completion:^(NSArray *lines) {
+        if (lines.count) completion(lines);
+        else [self tryCandidates:candidates index:index + 1 provider:provider completion:completion];
+    }];
 }
-
-#pragma mark - 网易云
-
-- (void)searchNetEase:(NSString *)query target:(double)targetSec
-               artist:(nullable NSString *)artist
-           completion:(void (^)(NSNumber *_Nullable songId))completion {
-    NSString *urlStr = [NSString stringWithFormat:
-        @"https://music.163.com/api/search/get/web?s=%@&type=1&limit=8",
-        [query stringByAddingPercentEncodingWithAllowedCharacters:
-            [NSCharacterSet URLQueryAllowedCharacterSet]]];
-    [self getJSON:urlStr referer:@"https://music.163.com/" completion:^(id _Nullable json) {
-        NSArray *songs = json[@"result"][@"songs"];
-        if (![songs isKindOfClass:[NSArray class]]) { completion(nil); return; }
-        NSString *bestId = nil, *bestName = nil;
-        double bestScore = 1e9;
-        for (NSDictionary *song in songs) {
-            NSString *name = song[@"name"];
-            id sid = song[@"id"];
-            if (![name isKindOfClass:[NSString class]] || ![sid isKindOfClass:[NSNumber class]]) continue;
-            id durVal = song[@"duration"];
-            double dur = [durVal isKindOfClass:[NSNumber class]]
-                ? [(NSNumber *)durVal doubleValue] / 1000.0 : 0;
-            NSMutableString *art = [NSMutableString string];
-            for (NSDictionary *a in [song[@"artists"] isKindOfClass:[NSArray class]]
-                    ? song[@"artists"] : @[])
-                [art appendFormat:@"%@ ", a[@"name"] ?: @""];
-            double score = [TBLyrics scoreCandidateName:name candidateArt:art query:query
-                playingArtist:artist ?: @"" targetSec:targetSec candidateSec:dur];
-            if (score < bestScore) { bestScore = score; bestId = sid; bestName = name; }
+- (void)fetchLyric:(id)identifier provider:(NSUInteger)provider completion:(TBLyricsCallback)completion {
+    if (self.finished) return;
+    NSString *key = [NSString stringWithFormat:@"%lu:%@", (unsigned long)provider, identifier];
+    if ([self.triedIDs containsObject:key]) { completion(nil); return; }
+    [self.triedIDs addObject:key];
+    NSString *url = provider == 0 ? @"https://music.163.com/api/song/lyric"
+                                  : @"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg";
+    NSDictionary *parameters = provider == 0 ? @{@"id": identifier, @"lv": @1, @"kv": @1, @"tv": @-1}
+                                              : @{@"songmid": identifier, @"g_tk": @5381, @"format": @"json"};
+    [self getJSON:url parameters:parameters provider:provider completion:^(NSDictionary *json) {
+        NSString *text = provider == 0 ? TBString(TBDictionary(json[@"lrc"])[@"lyric"]) : TBString(json[@"lyric"]);
+        if (provider == 1 && text.length) {
+            NSData *data = [[NSData alloc] initWithBase64EncodedString:text options:NSDataBase64DecodingIgnoreUnknownCharacters];
+            text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
         }
-        completion(bestId);
+        NSArray *lines = [TBLRCParser parse:text ?: @""];
+        TBLog(@"[%@] lyric %@ id=%@ text=%lu lines=%lu", self.requestID, provider == 0 ? @"NetEase" : @"QQ",
+              identifier, (unsigned long)text.length, (unsigned long)lines.count);
+        completion(lines);
     }];
 }
-
-- (void)fetchNetEaseLyric:(NSNumber *)songId
-               completion:(void (^)(NSArray<TBLyricLine *> *_Nullable lines))completion {
-    NSString *urlStr = [NSString stringWithFormat:
-        @"https://music.163.com/api/song/lyric?id=%@&lv=1&kv=1&tv=-1", songId];
-    [self getJSON:urlStr referer:@"https://music.163.com/" completion:^(id _Nullable json) {
-        NSString *lrcText = json[@"lrc"][@"lyric"];
-        completion([lrcText isKindOfClass:[NSString class]]
-            ? [TBLyrics parseLRC:lrcText] : nil);
-    }];
-}
-
-#pragma mark - QQ 音乐(网易云缺词时的第二来源)
-
-- (void)searchQQ:(NSString *)query target:(double)targetSec
-          artist:(nullable NSString *)artist
-      completion:(void (^)(NSString *_Nullable songMid))completion {
-    NSString *urlStr = [NSString stringWithFormat:
-        @"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=%@&format=json",
-        [query stringByAddingPercentEncodingWithAllowedCharacters:
-            [NSCharacterSet URLQueryAllowedCharacterSet]]];
-    [self getJSON:urlStr referer:@"https://y.qq.com/" completion:^(id _Nullable json) {
-        NSArray *songs = json[@"data"][@"song"][@"list"];
-        if (![songs isKindOfClass:[NSArray class]]) { completion(nil); return; }
-        NSString *bestMid = nil;
-        double bestScore = 1e9;
-        for (NSDictionary *song in songs) {
-            NSString *mid = song[@"songmid"];
-            NSString *name = song[@"songname"];
-            if (![mid isKindOfClass:[NSString class]]) continue;
-            double dur = [song[@"interval"] isKindOfClass:[NSNumber class]]
-                ? [song[@"interval"] doubleValue] : 0;
-            NSMutableString *art = [NSMutableString string];
-            for (NSDictionary *a in [song[@"singer"] isKindOfClass:[NSArray class]]
-                    ? song[@"singer"] : @[])
-                [art appendFormat:@"%@ ", a[@"name"] ?: @""];
-            double score = [TBLyrics scoreCandidateName:name candidateArt:art query:query
-                playingArtist:artist ?: @"" targetSec:targetSec candidateSec:dur];
-            if (score < bestScore) { bestScore = score; bestMid = mid; }
-        }
-        completion(bestMid);
-    }];
-}
-
-- (void)fetchQQLyric:(NSString *)mid
-          completion:(void (^)(NSArray<TBLyricLine *> *_Nullable lines))completion {
-    NSString *urlStr = [NSString stringWithFormat:
-        @"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=%@&g_tk=5381&format=json", mid];
-    [self getJSON:urlStr referer:@"https://y.qq.com/" completion:^(id _Nullable json) {
-        NSString *b64 = json[@"lyric"];
-        if (![b64 isKindOfClass:[NSString class]] || !b64.length) { completion(nil); return; }
-        NSData *data = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
-        NSString *lrcText = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        completion([TBLyrics parseLRC:lrcText ?: @""]);
-    }];
-}
-
-#pragma mark - 通用请求与解析
-
-- (void)getJSON:(NSString *)urlStr referer:(NSString *)referer
-     completion:(void (^)(id _Nullable json))completion {
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
-    // 两家接口都要求浏览器 UA + 对应域名 Referer,否则 403/空结果
-    [req setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"
-        forHTTPHeaderField:@"User-Agent"];
-    [req setValue:referer forHTTPHeaderField:@"Referer"];
-    req.timeoutInterval = 10;
-    [[[NSURLSession sharedSession] dataTaskWithRequest:req
-        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-            id json = nil;
-            if (data && (!err || !data.length)) {
-                json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+- (void)getJSON:(NSString *)url parameters:(NSDictionary *)parameters provider:(NSUInteger)provider
+     completion:(void (^)(NSDictionary *json))completion {
+    if (self.finished) return;
+    NSURLComponents *components = [NSURLComponents componentsWithString:url];
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSString *key in parameters) [items addObject:[NSURLQueryItem queryItemWithName:key value:[parameters[key] description]]];
+    components.queryItems = items;
+    components.percentEncodedQuery = [components.percentEncodedQuery stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:components.URL];
+    request.timeoutInterval = 6;
+    [request setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:provider == 0 ? @"https://music.163.com/" : @"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
+    __block __weak NSURLSessionDataTask *weakTask;
+    NSURLSessionDataTask *task = [self.service.session dataTaskWithRequest:request completionHandler:
+        ^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (id)response : nil;
+        NSDictionary *json = @{};
+        NSError *jsonError = nil;
+        NSString *rejection = @"none";
+        if (!error && http.statusCode >= 200 && http.statusCode < 300 && data.length && data.length <= 4 * 1024 * 1024) {
+            id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+            json = TBDictionary(root);
+            if (![root isKindOfClass:NSDictionary.class]) rejection = @"json-shape";
+            NSNumber *code = [json[@"code"] isKindOfClass:NSNumber.class] ? json[@"code"] : nil;
+            if (code && code.integerValue != (provider == 0 ? 200 : 0)) {
+                rejection = [NSString stringWithFormat:@"business-code-%@", code];
+                json = @{};
             }
-            completion(json);
-        }] resume];
-}
-
-+ (nullable NSArray<TBLyricLine *> *)parseLRC:(NSString *)lrc {
-    NSMutableArray<TBLyricLine *> *lines = [NSMutableArray array];
-    [lrc enumerateLinesUsingBlock:^(NSString *rawLine, BOOL *stop) {
-        NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if (!line.length) return;
-        // 收集行首所有 [mm:ss(.xx)] 时间戳
-        NSMutableArray<NSNumber *> *times = [NSMutableArray array];
-        NSRange search = NSMakeRange(0, line.length);
-        NSRegularExpression *re = [NSRegularExpression
-            regularExpressionWithPattern:@"^\\[(\\d{1,2}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]"
-                                 options:0 error:NULL];
-        while (search.location < line.length) {
-            NSTextCheckingResult *m = [re firstMatchInString:line options:0 range:search];
-            if (!m || m.range.location != search.location) break;
-            int min = (int)[[line substringWithRange:[m rangeAtIndex:1]] intValue];
-            int sec = (int)[[line substringWithRange:[m rangeAtIndex:2]] intValue];
-            NSString *fracStr = [m rangeAtIndex:3].location != NSNotFound
-                ? [line substringWithRange:[m rangeAtIndex:3]] : @"";
-            double frac = 0;
-            if (fracStr.length) {
-                // ".5" / ".50" / ".500" 均为 500ms — 逐位缩小,按实际位数归一
-                frac = [fracStr doubleValue];
-                for (int i = 0; i < (int)fracStr.length; i++) frac /= 10.0;
-            }
-            [times addObject:@(min * 60 + sec + frac)];
-            search = NSMakeRange(NSMaxRange(m.range), line.length - NSMaxRange(m.range));
         }
-        if (!times.count) return;
-        NSString *text = [line substringWithRange:search];
-        text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if (!text.length) text = @"♪";
-        for (NSNumber *t in times)
-            [lines addObject:[[TBLyricLine alloc] initWithTime:t.doubleValue text:text]];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSURLSessionDataTask *completedTask = weakTask;
+            if (completedTask) [self.tasks removeObject:completedTask];
+            if (!self.finished) {
+                TBLog(@"[%@] HTTP %@%@ status=%ld bytes=%lu error=%@ parse=%@ rejection=%@", self.requestID,
+                      components.host, components.path, (long)http.statusCode, (unsigned long)data.length,
+                      error ? [NSString stringWithFormat:@"%@/%ld", error.domain, (long)error.code] : @"none",
+                      jsonError ? @(jsonError.code).stringValue : @"ok", rejection);
+                completion(json);
+            }
+        });
     }];
-    if (!lines.count) return nil;
-    [lines sortUsingComparator:^NSComparisonResult(TBLyricLine *a, TBLyricLine *b) {
-        return a.time == b.time ? NSOrderedSame : (a.time < b.time ? NSOrderedAscending : NSOrderedDescending);
-    }];
-    return lines;
+    weakTask = task;
+    [self.tasks addObject:task];
+    [task resume];
 }
-
 @end
-
-NS_ASSUME_NONNULL_END

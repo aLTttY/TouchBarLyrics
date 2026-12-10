@@ -1,56 +1,81 @@
 # TouchBarLyrics
 
-在 MacBook Pro 的 **Touch Bar** 上常驻显示当前播放歌曲的歌词(逐行同步滚动),附带 ⏮ ⏯ ⏭ 播放控制。支持网易云音乐、Apple Music 等一切会注册系统"正在播放"的播放器。
+在 MacBook Pro 的 **Touch Bar** 上显示当前歌曲的逐行歌词，附带 ⏮ ⏯ ⏭ 播放控制。通过系统 MediaRemote 获取网易云音乐、Apple Music 等播放器的播放信息。
 
-仅支持**带 Touch Bar 的 Intel MacBook Pro**(2016–2019 款及 2020 13" M1 之前的 Intel 机型),macOS 13+。已在 macOS Sonoma 14.6 / MacBookPro16,2 上实机验证。
+运行环境：macOS 13+、带 Touch Bar 的 MacBook Pro。原版本已在 macOS Sonoma 14.6 / MacBookPro16,2 验证；其他系统与机型需实机确认。Touch Bar 与 MediaRemote 使用私有接口，系统升级可能影响可用性。
 
-## 功能
-
-- 歌词条固定宽度(360pt,系统对 Touch Bar item 宽度有动态上限,过宽会被清零),歌词逐行滚动;自动按歌名 + 歌手搜索网易云歌词并缓存
-- ⏮ ⏯ ⏭ 直接控制系统媒体键,网易云在前台与否都能控制
-- Control Strip 常驻 ♪ 按钮:歌词被收起后点击即可重新展开
-- 收起:左侧系统圆形 ✕
-- 锁屏解锁后自动重新展开
-- 开机自启(LaunchAgent)
-
-## 使用
+## 构建与启动
 
 ```bash
-# 构建并启动
 ./build.sh
 open TouchBarLyrics.app
 ```
 
-## 开机自启
-
-已通过 LaunchAgent 配置:
+默认产物位于项目目录。也可以显式指定安装位置：
 
 ```bash
-# 查看/加载/卸载
-launchctl list | grep touchbarlyrics
-launchctl load   ~/Library/LaunchAgents/com.github.alty.touchbarlyrics.plist
-launchctl unload ~/Library/LaunchAgents/com.github.alty.touchbarlyrics.plist
+./build.sh "$HOME/TouchBarLyrics.app"
 ```
 
-**注意**:LaunchAgent 里写的是 app 的绝对路径。如果你把 `TouchBarLyrics.app` 移动到别处(比如 `/Applications`),需要修改 `~/Library/LaunchAgents/com.github.alty.touchbarlyrics.plist` 里的 `ProgramArguments` 路径后重新 `launchctl load`。
+编译、组装、ad-hoc 签名和签名校验成功后才替换目标 app。构建不会启动程序，也不会修改 LaunchAgent。更新正在运行的程序后，需要退出旧进程再打开新 app。
 
-## 原理与限制
+## 歌词匹配
 
-- **播放信息**:`MediaRemote` 私有框架读取系统"正在播放"(歌名/歌手/时长/播放状态)
-- **进度插值**:网易云客户端只在事件(切歌/拖动进度/暂停)时重发布 `(elapsed, timestamp, rate)` 快照,平时冻结。播放进度按 [LyricsX MediaRemoteAdapter](https://github.com/MxIris-LyricsX-Project/mediaremote-adapter-framework) 同款公式无状态计算:`elapsed + (now - timestamp) × rate`,每次快照重发布(含拖动)自动精确归位。**暂停判定用实时的 `IsPlaying` 信号**(字典里的 rate 是滞后的):暂停即冻结,恢复即续走;暂停期间拖动进度直接落位到新位置
-- **歌词来源**:网易云公开 Web API(搜索 + LRC),无需登录;纯音乐/无歌词歌曲显示歌名
-- **Touch Bar 接管**:`NSTouchBarItem.addSystemTrayItem`(Control Strip ♪)+ `NSTouchBar.presentSystemModalTouchBar`(全宽接管),均为私有 API,苹果未来系统更新可能使其失效
+- 先只读访问当前用户的网易云本地历史库，同时读取 WAL 中尚未合并的新记录。历史记录也必须通过歌名、歌手、时长校验。
+- 没有可靠历史记录时，立即搜索网易云；缺词或查询失败时继续尝试其他匹配候选与 QQ 音乐。
+- 歌名保留 Live、Remix、Cover、伴奏等版本文字；系统可能只提供合作歌曲的一位歌手：允许系统歌手名单是候选完整名单的子集，此时必须同时具备时长，且相差不超过 2 秒；歌手名单完全一致时，时长容差为时长的 1.5%，限制在 2–5 秒。
+- 没有歌手信息时，至少需要歌名和时长；相近评分的多个候选会被拒绝。
+- 这是一项保守的匹配策略。平台命名不同、歌手不匹配、时长不符或缺少同步歌词时，可能显示“暂无可靠歌词”。仅靠这些元数据仍无法区分全部录音，不能保证每首歌曲都匹配成功。
+- 单次请求总等待时间最多约 25 秒；只有一次延迟历史查询重试，不再先等三分多钟。网络失败不写入缓存；成功缓存最多 128 首，区分歌名、歌手和时长。
+- 切歌会取消旧网络请求，并使用请求代次隔离结果，包括快速 A → B → A。同名换歌手、明显改变时长以及补齐时长也会重新查词。
+
+## 同步与 Touch Bar
+
+- 初次接入按 MediaRemote 的 elapsed、timestamp、rate 计算进度，随后用单调时钟推进。
+- 暂停冻结进度，暂停时拖动直接落到新位置；恢复时保留新的进度快照，旧快照不会累加整段暂停时间。
+- 歌词条宽度 360pt，超长歌词水平滚动。♪ 按钮可以重新展开；切歌、恢复播放及解锁/唤醒时也会重新展开。
+- 收起使用系统左侧 ✕。取消了每 90 秒强制展开的定时器。
+- 私有接口缺失时在启动阶段报错；监听、定时器和正在进行的查词请求在停止时清理。
+
+## 测试
+
+```bash
+./tests/run.sh
+```
+
+使用 macOS Command Line Tools 直接编译，HTTP 通过 `NSURLProtocol` 离线模拟，不访问实际音乐接口。测试包括匹配与版本拒绝、LRC 多时间戳、暂停/拖动/恢复、切歌竞态、缓存隔离、HTTP/JSON/网络异常、SQLite WAL 与延迟写入、取消以及真实 25 秒总超时，整体约半分钟。
+
+这些测试不能替代真实播放器、外部接口与 Touch Bar 的实机验收。
+
+## 诊断日志
+
+正常运行会写入 `~/Library/Logs/TouchBarLyrics.log`，记录当前歌曲、历史 ID 命中、候选拒绝原因、HTTP/解析错误和最终结果，不记录歌词正文。日志超过约 512KB 时轮换为 `TouchBarLyrics.previous.log`，最多保留两份。
+
+## 开机自启
+
+项目不会自动安装 LaunchAgent。已有配置可按原方式管理：
+
+```bash
+launchctl list | grep -i touchbarlyrics
+```
+
+加载或卸载时请使用实际的 plist 文件路径及 label；label 不一定等于 app 的 Bundle Identifier。LaunchAgent 的 `ProgramArguments` 使用 app 可执行文件的绝对路径，改变安装位置后需同步修改已有配置。
 
 ## 目录
 
-```
+```text
 src/
-  main.m                    入口 + 启动自检
-  TBPrivate.h/.m            DFRFoundation 私有 C 函数加载
-  TBMediaRemote.h/.m        MediaRemote 桥(通知 + 轮询兜底)
-  TBLyrics.h/.m             网易云搜索/歌词 API + LRC 解析 + 缓存
-  TBTouchBarController.h/.m Touch Bar UI + 进度插值 + 歌词同步
-build.sh                    一键构建(ad-hoc 签名)
+  main.m                   入口与启动自检
+  TBPrivate.h/.m           Touch Bar 私有接口加载与能力检查
+  TBMediaRemote.h/.m       串行播放信息请求、通知、轮询与生命周期
+  TBPlaybackState.h/.m     歌曲身份和播放时钟
+  TBTrackMatcher.h/.m      保守的歌曲匹配规则
+  TBDiagnostics.h/.m       有大小上限的本地诊断日志
+  TBLRCParser.h/.m         不可变歌词行与 LRC 解析
+  TBLyrics.h/.m            可取消、有限时的查词流程与缓存
+  TBTouchBarController.h/.m Touch Bar UI 与请求代次管理
+build.sh                   构建与 ad-hoc 签名
+tests/                     离线回归测试
 ```
 
 个人学习用途。

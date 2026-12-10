@@ -12,6 +12,7 @@
 @implementation AppDelegate
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
+    (void)n;
     if (!TBLoadDFRFoundation()) {
         [self fatal:@"无法加载 Touch Bar 私有框架(DFRFoundation)。\n"
                   @"本 app 仅支持带 Touch Bar 的 Intel MacBook Pro(macOS 13+)。"];
@@ -26,6 +27,11 @@
     NSLog(@"[TouchBarLyrics] running pid=%d", getpid());
 }
 
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    [_controller stop];
+}
+
 - (void)fatal:(NSString *)msg {
     // LSUIElement app 也能弹窗
     NSAlert *a = [[NSAlert alloc] init];
@@ -37,12 +43,14 @@
 
 @end
 
-int main(int argc, const char *argv[]) {
+int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory]; // 无 Dock 图标
-        [app setDelegate:[[AppDelegate alloc] init]];
+        __attribute__((objc_precise_lifetime)) AppDelegate *delegate = [[AppDelegate alloc] init];
+        [app setDelegate:delegate];
         [app run];
+        (void)delegate;
     }
     return 0;
 }
